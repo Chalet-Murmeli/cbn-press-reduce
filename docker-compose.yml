@@ -1,0 +1,17 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18482:18482"
+    environment:
+      PYTHONPATH: /app/src
+      CBN_PRESS_HOST: 0.0.0.0
+      CBN_PRESS_PORT: "18482"
+      CBN_PRESS_DB: /app/data/cbn_press_ledger.db
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18482/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
