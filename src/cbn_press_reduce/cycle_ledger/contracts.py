@@ -147,10 +147,90 @@ class ShieldedAnvilRecord:
     action: str
     scale_factor: float
     reason: str
+    cycle_ts: int | None = None
+    median_oil_mpa: float | None = None
+    active_axes: int | None = None
+    missing_axes: tuple[str, ...] = ()
+    measured_support: bool = True
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize shielded anvil record."""
-        return asdict(self)
+        """Serialize shielded anvil / eccentric-load evidence record."""
+        data = asdict(self)
+        data["missing_axes"] = list(self.missing_axes)
+        return data
+
+
+@dataclass(frozen=True)
+class EccentricEvidenceRow:
+    """One persisted eccentric-load evidence row joined with its batch and checkpoint state."""
+
+    shield_id: int
+    batch_key: str
+    press_id: str
+    anvil_axis: str
+    cycle_ts: int | None
+    oil_pressure_mpa: float
+    delta_from_median_mpa: float
+    median_oil_mpa: float | None
+    active_axes: int | None
+    missing_axes: tuple[str, ...]
+    measured_support: bool
+    action: str
+    scale_factor: float
+    reason: str
+    created_at: str
+    commit_status: str
+    commit_ckpt_id: int | None
+    recipe_id: str
+    recipe_version: int
+    checkpoint_rolled_back: bool
+    adopted: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize evidence row with its current calibration-adoption verdict."""
+        data = asdict(self)
+        data["missing_axes"] = list(self.missing_axes)
+        data["eccentric_delta_mpa"] = self.delta_from_median_mpa
+        return data
+
+
+@dataclass(frozen=True)
+class EccentricReconciliation:
+    """Reconciliation of eccentric-load evidence against the currently adopted calibration."""
+
+    current_ckpt_id: int
+    current_recipe_id: str
+    current_recipe_version: int
+    total_evidence: int
+    adopted_count: int
+    voided_count: int
+    adopted_records: tuple[EccentricEvidenceRow, ...]
+    voided_records: tuple[EccentricEvidenceRow, ...]
+    adopted_batch_keys: tuple[str, ...]
+    voided_batch_keys: tuple[str, ...]
+    max_adopted_delta_mpa: float
+    max_voided_delta_mpa: float
+    by_axis: dict[str, dict[str, float]]
+    consistent: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize reconciliation report for audit/HTTP/CLI consumers."""
+        return {
+            "current_ckpt_id": self.current_ckpt_id,
+            "current_recipe_id": self.current_recipe_id,
+            "current_recipe_version": self.current_recipe_version,
+            "total_evidence": self.total_evidence,
+            "adopted_count": self.adopted_count,
+            "voided_count": self.voided_count,
+            "adopted_batch_keys": list(self.adopted_batch_keys),
+            "voided_batch_keys": list(self.voided_batch_keys),
+            "max_adopted_delta_mpa": self.max_adopted_delta_mpa,
+            "max_voided_delta_mpa": self.max_voided_delta_mpa,
+            "by_axis": {axis: dict(stats) for axis, stats in self.by_axis.items()},
+            "consistent": self.consistent,
+            "adopted_records": [row.to_dict() for row in self.adopted_records],
+            "voided_records": [row.to_dict() for row in self.voided_records],
+        }
 
 
 @dataclass(frozen=True)

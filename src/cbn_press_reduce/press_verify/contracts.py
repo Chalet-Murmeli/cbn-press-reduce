@@ -15,6 +15,15 @@ class VerifyPolicy:
     max_quarantine_ratio: float = 0.60
     max_acceptable_loss: float = 100.0
     min_active_samples: int = 1
+    # A calibration batch must observe every one of the six orthogonal anvil axes at least
+    # once (global batch coverage). Batches that miss several top hammers are held and their
+    # weights are not advanced, while measured eccentric evidence is still retained.
+    min_distinct_axes: int = 6
+    # When positive, every (press_id, cycle_ts) cross-section must contain at least this
+    # many measured axes; 0 disables the per-section hard gate (batch-level gate still runs).
+    min_axes_per_cross_section: int = 0
+    # Whether coverage insufficiency contributes a HELD reason (set False for diagnostics only).
+    enforce_axis_coverage: bool = True
 
 
 @dataclass(frozen=True)
@@ -55,11 +64,27 @@ class BatchPipelineResult:
     quarantined_count: int
     mean_loss: float
     parity: ParityCheckReport
+    covered_axes: tuple[str, ...] = ()
+    missing_axes: tuple[str, ...] = ()
+    axis_coverage_ratio: float = 1.0
+    cross_section_count: int = 0
+    complete_cross_sections: int = 0
+    incomplete_cross_sections: int = 0
+    coverage_blocked: bool = False
+    coverage_reasons: tuple[str, ...] = ()
+    eccentric_evidence_count: int = 0
+    eccentric_record_count: int = 0
+    eccentric_downweighted_count: int = 0
+    eccentric_quarantined_count: int = 0
+    eccentric_max_delta_mpa: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize full batch execution result for CLI and HTTP API responses."""
         data = asdict(self)
         data["weights"] = list(self.weights)
+        data["covered_axes"] = list(self.covered_axes)
+        data["missing_axes"] = list(self.missing_axes)
+        data["coverage_reasons"] = list(self.coverage_reasons)
         return data
 
 
@@ -78,6 +103,11 @@ class PressCommitAudit:
     active_recipe_id: str
     active_recipe_version: int
     shielded_anvils_total: int
+    eccentric_evidence_total: int = 0
+    eccentric_adopted_total: int = 0
+    eccentric_voided_total: int = 0
+    eccentric_max_adopted_delta_mpa: float = 0.0
+    eccentric_reconciliation_consistent: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize aggregated verification audit summary."""

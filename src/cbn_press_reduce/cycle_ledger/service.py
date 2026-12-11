@@ -13,6 +13,8 @@ from typing import Any, Sequence
 
 from cbn_press_reduce.cycle_ledger.contracts import (
     AnvilCheckpoint,
+    EccentricEvidenceRow,
+    EccentricReconciliation,
     LedgerSnapshot,
     OptimisticLockError,
     PressBatchCommit,
@@ -51,7 +53,18 @@ SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS shielded_anvils ("
     "shield_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL, press_id TEXT NOT NULL,"
     "anvil_axis TEXT NOT NULL, oil_pressure_mpa REAL NOT NULL, delta_from_median_mpa REAL NOT NULL,"
-    "action TEXT NOT NULL, scale_factor REAL NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL);"
+    "action TEXT NOT NULL, scale_factor REAL NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL,"
+    "cycle_ts INTEGER, median_oil_mpa REAL, active_axes INTEGER,"
+    "missing_axes_json TEXT NOT NULL DEFAULT '[]', measured_support INTEGER NOT NULL DEFAULT 1);"
+)
+
+# Additive columns for databases created by earlier snapshots; ALTER is idempotent via PRAGMA check.
+SHIELD_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("cycle_ts", "INTEGER"),
+    ("median_oil_mpa", "REAL"),
+    ("active_axes", "INTEGER"),
+    ("missing_axes_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("measured_support", "INTEGER NOT NULL DEFAULT 1"),
 )
 
 
@@ -78,7 +91,18 @@ class CycleLedgerService:
             self._conn.execute("PRAGMA synchronous = NORMAL;")
             row = self._conn.execute("PRAGMA journal_mode = WAL;").fetchone()
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_shield_columns_unlocked()
             return str(row[0]).lower() if row else "memory"
+
+    def _migrate_shield_columns_unlocked(self) -> None:
+        """Add eccentric-evidence columns to legacy ``shielded_anvils`` tables."""
+        existing = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(shielded_anvils)").fetchall()
+        }
+        for column, ddl in SHIELD_COLUMN_MIGRATIONS:
+            if column not in existing:
+                self._conn.execute(f"ALTER TABLE shielded_anvils ADD COLUMN {column} {ddl}")
 
     def _bootstrap_defaults(self) -> None:
         with self._lock:
@@ -259,8 +283,18 @@ class CycleLedgerService:
                 for rec in shielded_records:
                     self._conn.execute(
                         "INSERT INTO shielded_anvils (batch_key, press_id, anvil_axis, oil_pressure_mpa, "
-                        "delta_from_median_mpa, action, scale_factor, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (batch_key, rec.press_id, rec.anvil_axis, float(rec.oil_pressure_mpa), float(rec.delta_from_median_mpa), rec.action, float(rec.scale_factor), rec.reason, now),
+                        "delta_from_median_mpa, action, scale_factor, reason, created_at, "
+                        "cycle_ts, median_oil_mpa, active_axes, missing_axes_json, measured_support) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            batch_key, rec.press_id, rec.anvil_axis, float(rec.oil_pressure_mpa),
+                            float(rec.delta_from_median_mpa), rec.action, float(rec.scale_factor),
+                            rec.reason, now, rec.cycle_ts,
+                            None if rec.median_oil_mpa is None else float(rec.median_oil_mpa),
+                            None if rec.active_axes is None else int(rec.active_axes),
+                            json.dumps(list(rec.missing_axes), ensure_ascii=False),
+                            1 if rec.measured_support else 0,
+                        ),
                     )
                 commit_row = self._conn.execute("SELECT * FROM press_batch_commits WHERE commit_id = ?", (int(cur.lastrowid),)).fetchone()
                 latest_ckpt = self._latest_valid_checkpoint_unlocked()
@@ -350,3 +384,169 @@ class CycleLedgerService:
                 rolled_back_batches=counts.get("ROLLED_BACK", 0),
                 shielded_anvils_total=int(shielded_row["cnt"]) if shielded_row else 0,
             )
+
+    ECCENTRIC_SELECT_SQL = (
+        "SELECT s.shield_id AS shield_id, s.batch_key AS batch_key, s.press_id AS press_id, "
+        "s.anvil_axis AS anvil_axis, s.cycle_ts AS cycle_ts, s.oil_pressure_mpa AS oil_pressure_mpa, "
+        "s.delta_from_median_mpa AS delta_from_median_mpa, s.median_oil_mpa AS median_oil_mpa, "
+        "s.active_axes AS active_axes, s.missing_axes_json AS missing_axes_json, "
+        "s.measured_support AS measured_support, s.action AS action, s.scale_factor AS scale_factor, "
+        "s.reason AS reason, s.created_at AS created_at, "
+        "c.status AS commit_status, c.ckpt_id AS commit_ckpt_id, "
+        "c.recipe_id AS recipe_id, c.recipe_version AS recipe_version, "
+        "k.rolled_back AS checkpoint_rolled_back "
+        "FROM shielded_anvils s "
+        "LEFT JOIN press_batch_commits c ON c.batch_key = s.batch_key "
+        "LEFT JOIN anvil_checkpoints k ON k.ckpt_id = c.ckpt_id"
+    )
+
+    @staticmethod
+    def _row_to_eccentric_row(row: sqlite3.Row) -> EccentricEvidenceRow:
+        try:
+            missing = tuple(str(a) for a in json.loads(row["missing_axes_json"] or "[]"))
+        except (ValueError, TypeError):
+            missing = ()
+        ckpt_rolled_back = bool(int(row["checkpoint_rolled_back"])) if row["checkpoint_rolled_back"] is not None else False
+        commit_status = str(row["commit_status"]) if row["commit_status"] is not None else "UNKNOWN"
+        commit_ckpt_id = int(row["commit_ckpt_id"]) if row["commit_ckpt_id"] is not None else None
+        adopted = (
+            commit_status == "COMMITTED"
+            and commit_ckpt_id is not None
+            and not ckpt_rolled_back
+        )
+        return EccentricEvidenceRow(
+            shield_id=int(row["shield_id"]),
+            batch_key=str(row["batch_key"]),
+            press_id=str(row["press_id"]),
+            anvil_axis=str(row["anvil_axis"]),
+            cycle_ts=int(row["cycle_ts"]) if row["cycle_ts"] is not None else None,
+            oil_pressure_mpa=float(row["oil_pressure_mpa"]),
+            delta_from_median_mpa=float(row["delta_from_median_mpa"]),
+            median_oil_mpa=float(row["median_oil_mpa"]) if row["median_oil_mpa"] is not None else None,
+            active_axes=int(row["active_axes"]) if row["active_axes"] is not None else None,
+            missing_axes=missing,
+            measured_support=bool(int(row["measured_support"])) if row["measured_support"] is not None else True,
+            action=str(row["action"]),
+            scale_factor=float(row["scale_factor"]),
+            reason=str(row["reason"]),
+            created_at=str(row["created_at"]),
+            commit_status=commit_status,
+            commit_ckpt_id=commit_ckpt_id,
+            recipe_id=str(row["recipe_id"]) if row["recipe_id"] is not None else "",
+            recipe_version=int(row["recipe_version"]) if row["recipe_version"] is not None else 0,
+            checkpoint_rolled_back=ckpt_rolled_back,
+            adopted=adopted,
+        )
+
+    def _fetch_eccentric_rows_unlocked(
+        self,
+        *,
+        adopted_only: bool = False,
+        batch_key: str | None = None,
+        press_id: str | None = None,
+        anvil_axis: str | None = None,
+        measured_only: bool = False,
+    ) -> list[EccentricEvidenceRow]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if batch_key:
+            clauses.append("s.batch_key = ?")
+            params.append(batch_key)
+        if press_id:
+            clauses.append("s.press_id = ?")
+            params.append(press_id)
+        if anvil_axis:
+            clauses.append("s.anvil_axis = ?")
+            params.append(anvil_axis)
+        if measured_only:
+            clauses.append("COALESCE(s.measured_support, 1) = 1")
+        sql = self.ECCENTRIC_SELECT_SQL
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY s.shield_id ASC"
+        rows = [self._row_to_eccentric_row(r) for r in self._conn.execute(sql, params).fetchall()]
+        if adopted_only:
+            rows = [r for r in rows if r.adopted]
+        return rows
+
+    def list_eccentric_evidence(
+        self,
+        *,
+        adopted_only: bool = False,
+        batch_key: str | None = None,
+        press_id: str | None = None,
+        anvil_axis: str | None = None,
+        measured_only: bool = False,
+    ) -> list[EccentricEvidenceRow]:
+        """List persisted eccentric-load evidence with current adoption verdicts.
+
+        Maintenance callers can inspect ``adopted_only=False`` to see every row that has real
+        measured support -- including HELD or later-voided batches -- while reconciliation
+        uses ``adopted_only=True`` (or :meth:`reconcile_eccentric_loads`) to keep only evidence
+        still adopted by the current calibration checkpoint lineage.
+        """
+        with self._lock:
+            return self._fetch_eccentric_rows_unlocked(
+                adopted_only=adopted_only,
+                batch_key=batch_key,
+                press_id=press_id,
+                anvil_axis=anvil_axis,
+                measured_only=measured_only,
+            )
+
+    def reconcile_eccentric_loads(self) -> EccentricReconciliation:
+        """Reconcile all eccentric evidence against the currently adopted calibration.
+
+        A row is adopted iff its batch commit is ``COMMITTED`` and its linked checkpoint is
+        still live (``rolled_back=0``). Retracted batches, cascaded ``ROLLED_BACK`` commits,
+        HELD batches without checkpoints, and checkpoints superseded by a rollback are all
+        excluded from the adopted view even though their audit rows remain in the table.
+
+        The whole join runs under the ledger re-entrant lock, so concurrent rollback/retract
+        operations cannot interleave with the reconciliation snapshot.
+        """
+        with self._lock:
+            rows = self._fetch_eccentric_rows_unlocked()
+            current = self._latest_valid_checkpoint_unlocked()
+            adopted = tuple(r for r in rows if r.adopted)
+            voided = tuple(r for r in rows if not r.adopted)
+
+            adopted_keys = tuple(sorted({r.batch_key for r in adopted}))
+            voided_keys = tuple(sorted({r.batch_key for r in voided}))
+            by_axis: dict[str, dict[str, float]] = {}
+            for row in adopted:
+                bucket = by_axis.setdefault(
+                    row.anvil_axis,
+                    {"count": 0.0, "max_delta_mpa": 0.0, "sum_delta_mpa": 0.0},
+                )
+                bucket["count"] += 1.0
+                bucket["sum_delta_mpa"] += row.delta_from_median_mpa
+                bucket["max_delta_mpa"] = max(bucket["max_delta_mpa"], row.delta_from_median_mpa)
+            for bucket in by_axis.values():
+                count = bucket["count"]
+                bucket["mean_delta_mpa"] = bucket["sum_delta_mpa"] / count if count else 0.0
+
+            consistent = all(
+                r.commit_status == "COMMITTED" and r.commit_ckpt_id is not None
+                and not r.checkpoint_rolled_back
+                for r in adopted
+            )
+            return EccentricReconciliation(
+                current_ckpt_id=current.ckpt_id,
+                current_recipe_id=current.recipe_id,
+                current_recipe_version=current.recipe_version,
+                total_evidence=len(rows),
+                adopted_count=len(adopted),
+                voided_count=len(voided),
+                adopted_records=adopted,
+                voided_records=voided,
+                adopted_batch_keys=adopted_keys,
+                voided_batch_keys=voided_keys,
+                max_adopted_delta_mpa=max((r.delta_from_median_mpa for r in adopted), default=0.0),
+                max_voided_delta_mpa=max((r.delta_from_median_mpa for r in voided), default=0.0),
+                by_axis=by_axis,
+                consistent=consistent,
+            )
+
+    # Descriptive alias used by higher-level verification/HTTP facades.
+    get_eccentric_reconciliation = reconcile_eccentric_loads

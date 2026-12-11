@@ -38,11 +38,18 @@ def run_demo(db_path: str = ":memory:") -> dict[str, Any]:
             cutoff_ts=cutoff_ts,
             micro_batch_size=8,
         )
+        eccentric_readings = fuzz.generate_chamber_cycles(cycle_count=6, seed=1103)
+        eccentric_batch_result = verify.run_synthesis_batch(
+            readings=eccentric_readings,
+            batch_key="demo-six-axis-eccentric-001",
+            micro_batch_size=6,
+        )
         parity = fuzz.run_five_way_parity(sample_count=72, seed=1103, micro_batch_size=8)
         audit = verify.get_verification_summary()
         return {
             "command": "demo",
             "batch_result": batch_result.to_dict(),
+            "eccentric_batch_result": eccentric_batch_result.to_dict(),
             "five_way_parity": parity.to_dict(),
             "verification_audit": audit.to_dict(),
         }
@@ -50,11 +57,48 @@ def run_demo(db_path: str = ":memory:") -> dict[str, Any]:
         ledger.close()
 
 
-def run_bench(items: int, batches: int) -> dict[str, Any]:
+def run_bench(items: int, batches: int, scenario: str = "baseline") -> dict[str, Any]:
     """Run streaming micro-batch throughput and bounded-memory tracemalloc benchmark."""
     fuzz = AnvilFuzzService()
-    report = fuzz.run_memory_bench(items=items, batches=batches)
-    return {"command": "bench", "benchmark": report.to_dict()}
+    normalized = (scenario or "baseline").replace("-", "_").lower()
+    if normalized in {"baseline", "default", "standard"}:
+        report = fuzz.run_memory_bench(items=items, batches=batches)
+        return {"command": "bench", "scenario": "baseline", "benchmark": report.to_dict()}
+    if normalized == "all":
+        stress = fuzz.run_stress_scenarios(items=items, batches=batches)
+        return {"command": "bench", "scenario": "all", "stress": stress.to_dict()}
+    report = fuzz.run_condition_bench(normalized, items=items, batches=batches)
+    baseline = fuzz.run_memory_bench(items=items, batches=batches)
+    return {
+        "command": "bench",
+        "scenario": normalized,
+        "benchmark": report.to_dict(),
+        "baseline": baseline.to_dict(),
+        "baseline_check": {
+            "peak_limit_kib": 16_384.0,
+            "elapsed_limit_ms": 10_000.0,
+            "peak_within_baseline": report.peak_mem_kib <= 16_384.0,
+            "elapsed_within_baseline": report.elapsed_ms <= 10_000.0,
+            "within_baseline": report.peak_mem_kib <= 16_384.0 and report.elapsed_ms <= 10_000.0,
+        },
+    }
+
+
+def run_reconcile(db_path: str = ":memory:") -> dict[str, Any]:
+    """Print the current-calibration eccentric-load reconciliation for a ledger."""
+    ledger = CycleLedgerService(db_path=db_path)
+    try:
+        verify = PressVerifyService(ledger=ledger)
+        reconciliation = verify.get_eccentric_reconciliation()
+        audit = verify.get_verification_summary()
+        return {
+            "command": "reconcile",
+            "db": db_path,
+            "reconciliation": reconciliation.to_dict(),
+            "verification_audit": audit.to_dict(),
+        }
+    finally:
+        ledger.close()
 
 
 def run_fault_replay() -> dict[str, Any]:
@@ -78,8 +122,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser("bench", help="Run streaming micro-batch tracemalloc benchmark")
     p_bench.add_argument("--items", type=int, default=600, help="Total sensor readings to stream")
     p_bench.add_argument("--batches", type=int, default=30, help="Number of micro-batches")
+    p_bench.add_argument(
+        "--scenario",
+        default="baseline",
+        help="Stress condition: baseline, large-offset/large_offset (1e9 K), broken-tc/broken_tc, combined, all",
+    )
 
     sub.add_parser("fault-replay", help="Replay recipe switch, retraction, and sensor faults")
+
+    p_reconcile = sub.add_parser(
+        "reconcile", help="Reconcile measured eccentric-load evidence against current calibration"
+    )
+    p_reconcile.add_argument("--db", default=os.environ.get("CBN_PRESS_DB", ":memory:"), help="SQLite ledger path")
 
     p_serve = sub.add_parser("serve", help="Start pure-stdlib HTTP diagnostic server")
     p_serve.add_argument(
@@ -112,9 +166,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if payload["five_way_parity"]["equivalent"] else 1
 
     if args.subcommand == "bench":
-        payload = run_bench(items=args.items, batches=args.batches)
+        payload = run_bench(items=args.items, batches=args.batches, scenario=args.scenario)
         print(json.dumps(payload, indent=2, ensure_ascii=False))
+        if args.scenario == "all":
+            return 0 if payload["stress"]["all_within_baseline"] else 1
+        if args.scenario != "baseline":
+            return 0 if payload["baseline_check"]["within_baseline"] else 1
         return 0
+
+    if args.subcommand == "reconcile":
+        payload = run_reconcile(db_path=args.db)
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0 if payload["reconciliation"]["consistent"] else 1
 
     if args.subcommand == "fault-replay":
         payload = run_fault_replay()

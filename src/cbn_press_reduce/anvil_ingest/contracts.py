@@ -124,3 +124,77 @@ class IngestReport:
             "axis_counts": dict(self.axis_counts),
             "cutoff_ts": self.cutoff_ts,
         }
+
+
+@dataclass(frozen=True)
+class CrossSectionCoverage:
+    """Axis presence snapshot for one six-anvil chamber cross-section ``(press_id, cycle_ts)``."""
+
+    press_id: str
+    cycle_ts: int
+    reported_axes: tuple[str, ...]
+    measured_axes: tuple[str, ...]
+    missing_reported_axes: tuple[str, ...]
+    missing_measured_axes: tuple[str, ...]
+    reported_count: int
+    measured_count: int
+    complete: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize one cross-section coverage snapshot."""
+        return {
+            "press_id": self.press_id,
+            "cycle_ts": self.cycle_ts,
+            "reported_axes": list(self.reported_axes),
+            "measured_axes": list(self.measured_axes),
+            "missing_reported_axes": list(self.missing_reported_axes),
+            "missing_measured_axes": list(self.missing_measured_axes),
+            "reported_count": self.reported_count,
+            "measured_count": self.measured_count,
+            "complete": self.complete,
+        }
+
+
+@dataclass(frozen=True)
+class AxisCoverageReport:
+    """Batch-level six-axis evidence coverage used to gate calibration weight updates."""
+
+    total_readings: int
+    active_readings: int
+    blank_readings: int
+    distinct_reported_axes: tuple[str, ...]
+    distinct_measured_axes: tuple[str, ...]
+    reported_axis_count: int
+    measured_axis_count: int
+    coverage_ratio: float
+    cross_sections: tuple[CrossSectionCoverage, ...]
+    cross_section_count: int
+    complete_cross_section_count: int
+    incomplete_cross_section_count: int
+    missing_axis_slots: int
+    min_distinct_axes: int
+    min_axes_per_cross_section: int
+    sufficient_for_calibration: bool
+    blocking_reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize axis coverage telemetry for API/CLI diagnostics."""
+        return {
+            "total_readings": self.total_readings,
+            "active_readings": self.active_readings,
+            "blank_readings": self.blank_readings,
+            "distinct_reported_axes": list(self.distinct_reported_axes),
+            "distinct_measured_axes": list(self.distinct_measured_axes),
+            "reported_axis_count": self.reported_axis_count,
+            "measured_axis_count": self.measured_axis_count,
+            "coverage_ratio": round(self.coverage_ratio, 12),
+            "cross_section_count": self.cross_section_count,
+            "complete_cross_section_count": self.complete_cross_section_count,
+            "incomplete_cross_section_count": self.incomplete_cross_section_count,
+            "missing_axis_slots": self.missing_axis_slots,
+            "min_distinct_axes": self.min_distinct_axes,
+            "min_axes_per_cross_section": self.min_axes_per_cross_section,
+            "sufficient_for_calibration": self.sufficient_for_calibration,
+            "blocking_reasons": list(self.blocking_reasons),
+            "cross_sections": [section.to_dict() for section in self.cross_sections],
+        }

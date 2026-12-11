@@ -43,6 +43,8 @@
   - 否则：`ACCEPT`，`scale_factor = 1.0`。
 - 六缸同周期截面仲裁（按 `(press_id, cycle_ts)` 分组，先对非空槽样本按 `anvil_axis` 排序并计算精确油压中位数）：
   检查各轴相对同压机中位油压的偏置差 `|oil_pressure_mpa - median_mpa|`，识别单缸偏载过压并输出 `ShieldedAnvilRecord`。
+- **实测偏载证据（`ChamberShieldService.measure_eccentric_loads`）**：持久化到 `shielded_anvils.delta_from_median_mpa` 的值必须来自上述同周期实测油压中位数（`Decimal` 精确中位数），而不是相对配方基线的差值；断偶行只要油压有限且为正仍参与偏载统计。分析对输入顺序与拆片粒度不变：同一逻辑批的乱序分片并集与整批产出逐字节一致的证据指纹。截面不足 6 轴时仍输出 `PARTIAL_AXIS_SUPPORT` 证据（带 `missing_axes`、`active_axes`），供检修查询。
+- **缺轴证据闸门（`AnvilIngestService.assess_axis_coverage` + `VerifyPolicy`）**：批级必须观测到全部 6 个正交轴标签（默认 `min_distinct_axes=6`）；`min_axes_per_cross_section>0` 时还要求每个 `(press_id, cycle_ts)` 截面的实测轴数达标。证据不足时批次裁决为 `HELD`，原因码以 `missing_anvil_axes` / `insufficient_cross_section_axes` 开头，不插入新检查点、权重保持不变；该批已生成的实测偏载行仍随 HELD 提交落库，检修侧可经 `GET /api/press/eccentric-loads`（`adopted=false`）查询。
 
 ## 4. 确定性定点归约与步进更新规范
 
@@ -66,13 +68,28 @@ SQLite 数据库启用 `PRAGMA journal_mode=WAL` 与 `PRAGMA foreign_keys=ON`，
 1. `synthesis_recipes`：工艺配方版本表（复合唯一键 `(recipe_id, version)`，全局至多一条 `active=1`）。
 2. `anvil_checkpoints`：模型权重检查点表（记录 `recipe_id`、`recipe_version`、`step_index`、`weights_json`、`bias`、`weight_norm`、`checksum`、`rolled_back`）。
 3. `press_batch_commits`：微批提交审计表（唯一键 `batch_key` 保证提交幂等，状态为 `COMMITTED` / `HELD` / `RETRACTED` / `ROLLED_BACK`）。
-4. `shielded_anvils`：被降权或隔离的顶锤异常记录表（关联 `batch_key`、`press_id`、`anvil_axis`、`delta_from_median_mpa`、`action`、`scale_factor`）。
+4. `shielded_anvils`：被降权或隔离的顶锤异常/偏载证据记录表（关联 `batch_key`、`press_id`、`anvil_axis`、`oil_pressure_mpa`、`delta_from_median_mpa`（实测同截面中位数偏差）、`action`、`scale_factor`，以及二期证据列 `cycle_ts`、`median_oil_mpa`、`active_axes`、`missing_axes_json`、`measured_support`；旧库启动时经 `PRAGMA table_info` 检测并幂等 `ALTER TABLE` 补列）。
+
+### 5.1 偏载证据对账与并发回滚采纳规则
+
+`CycleLedgerService.reconcile_eccentric_loads()` 以单条 `shielded_anvils s LEFT JOIN press_batch_commits c ON c.batch_key=s.batch_key LEFT JOIN anvil_checkpoints k ON k.ckpt_id=c.ckpt_id` 在账本 `RLock` 内生成对账快照。一条偏载证据被“当前标定仍采纳”当且仅当：
+
+- 所属批次提交状态为 `COMMITTED`（`HELD` 无检查点、`RETRACTED`/`ROLLED_BACK` 一律不采纳）；
+- 其关联检查点存在且 `rolled_back = 0`（回滚到 `ckpt_id=C` 后，`C` 之后的检查点全部标记作废，`C` 自身及其批次证据继续采纳）。
+
+作废批次的审计行不删除，仅在对账中计入 `voided_records` / `voided_batch_keys`；并发回滚/撤回与对账经同一把可重入锁串行化，对账返回的每条 adopted 行都必须满足上述谓词且 `consistent=true`。检修查询 `list_eccentric_evidence(adopted_only=False)` 可看到全部有实测支撑的证据并附带 `adopted`/`commit_status` 判定。
 
 ## 6. HTTP API 与 CLI 契约
 
-- CLI 入口：`python3 -m cbn_press_reduce.cli {demo,bench,fault-replay,serve}`
-  - `demo`：输出 JSON 摘要，包含接入统计、五路等价最大偏差、提交状态与账本快照。
-  - `bench --items N --batches B`：输出吞吐量（samples/sec）与 `tracemalloc` 峰值内存（KiB）。
-  - `fault-replay`：依次回放并发切版冲突拦截、迟到分片撤回、检查点回滚隔离与异常传感屏蔽。
+- CLI 入口：`python3 -m cbn_press_reduce.cli {demo,bench,fault-replay,reconcile,serve}`
+  - `demo`：输出 JSON 摘要，包含接入统计、五路等价最大偏差、提交状态、账本快照，以及六轴实测偏载演示批结果。
+  - `bench --items N --batches B [--scenario {baseline,large-offset,broken-tc,combined,all}]`：输出吞吐量（samples/sec）与 `tracemalloc` 峰值内存（KiB）；极端工况流式压测同时运行缺轴覆盖评估与实测偏载分析，资源包络沿用既有基线（峰值 `< 16384 KiB`、耗时 `< 10000 ms`）。
+  - `fault-replay`：依次回放并发切版冲突拦截、迟到分片撤回、检查点回滚隔离、异常传感屏蔽、缺轴暂缓更新、实测偏载数值核对、回滚对账隔离、并发回滚对账一致性、乱序拆片等价与极端工况压测基线。
+  - `reconcile [--db PATH]`：输出当前标定采纳的偏载证据对账报告。
   - `serve --host H --port P`：启动标准库 `ThreadingHTTPServer`。
-- HTTP 响应统一返回 `application/json; charset=utf-8`，错误状态码明确区分 `400`（参数/校验失败）、`404`（未找到路由或记录）、`409`（版本乐观锁冲突或拦截）。
+- HTTP 响应统一返回 `application/json; charset=utf-8`，错误状态码明确区分 `400`（参数/校验失败）、`404`（未找到路由或记录）、`409`（版本乐观锁冲突或拦截，含缺轴/偏载/校验 HELD）。
+- 扩展路由：
+  - `GET /api/press/eccentric-loads?adopted=<0|1>&batch_key=&press_id=&anvil_axis=`：检修用偏载证据查询，默认返回全部有实测支撑的行并带 `adopted` 判定。
+  - `GET /api/press/reconciliation`（别名 `/api/press/eccentric-reconciliation`）：当前标定采纳口径的对账报告。
+  - `POST /api/press/cycles` 除 `readings` 外接受 `slices`（非空读数列表的数组），服务端按顺序拼装同一逻辑批后走统一管线，乱序拆片与整批等价。
+  - `POST /api/press/rollback` 响应额外携带 `eccentric_reconciliation` 计数摘要。

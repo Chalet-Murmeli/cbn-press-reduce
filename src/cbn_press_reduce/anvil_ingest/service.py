@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from typing import Iterable, Sequence
 
 from cbn_press_reduce.anvil_ingest.contracts import (
     ANVIL_AXES,
     ANVIL_AXIS_SET,
     AnvilReading,
+    AxisCoverageReport,
+    CrossSectionCoverage,
     IngestPolicy,
     IngestReport,
     PressShardFrame,
@@ -185,3 +188,111 @@ class AnvilIngestService:
         """Compute fraction of the six orthogonal anvil axes represented by active data."""
         covered = sum(1 for axis in ANVIL_AXES if report.axis_counts.get(axis, 0) > 0)
         return covered / float(len(ANVIL_AXES))
+
+    @staticmethod
+    def _has_measured_oil(reading: AnvilReading) -> bool:
+        """True when a reading carries a finite, physically plausible hydraulic measurement."""
+        return (
+            not reading.is_blank_slot
+            and isinstance(reading.oil_pressure_mpa, (int, float))
+            and math.isfinite(float(reading.oil_pressure_mpa))
+            and float(reading.oil_pressure_mpa) > 0.0
+        )
+
+    def assess_axis_coverage(
+        self,
+        readings: Iterable[AnvilReading],
+        *,
+        min_distinct_axes: int = len(ANVIL_AXES),
+        min_axes_per_cross_section: int = 0,
+    ) -> AxisCoverageReport:
+        """Assess six-anvil evidence completeness at batch and ``(press_id, cycle_ts)`` level.
+
+        Reported axes count every accepted channel label (including PLC blank placeholders);
+        measured axes additionally require a finite positive oil-pressure observation, so a
+        broken thermocouple never removes the hydraulic eccentric-load support.
+        """
+        rows = list(readings)
+        groups: dict[tuple[str, int], list[AnvilReading]] = defaultdict(list)
+        reported_global: set[str] = set()
+        measured_global: set[str] = set()
+        blank_readings = 0
+        active_readings = 0
+
+        for item in rows:
+            if not item.press_id or not item.press_id.strip() or item.anvil_axis not in ANVIL_AXIS_SET:
+                continue
+            if item.is_blank_slot:
+                blank_readings += 1
+            else:
+                active_readings += 1
+            reported_global.add(item.anvil_axis)
+            if self._has_measured_oil(item):
+                measured_global.add(item.anvil_axis)
+            groups[(item.press_id.strip(), int(item.cycle_ts))].append(item)
+
+        sections: list[CrossSectionCoverage] = []
+        missing_axis_slots = 0
+        for press_id, cycle_ts in sorted(groups):
+            group_rows = groups[(press_id, cycle_ts)]
+            reported_axes = tuple(a for a in ANVIL_AXES if any(r.anvil_axis == a for r in group_rows))
+            measured_axes = tuple(
+                a for a in ANVIL_AXES
+                if any(r.anvil_axis == a and self._has_measured_oil(r) for r in group_rows)
+            )
+            missing_reported = tuple(a for a in ANVIL_AXES if a not in reported_axes)
+            missing_measured = tuple(a for a in ANVIL_AXES if a not in measured_axes)
+            missing_axis_slots += len(missing_reported)
+            sections.append(
+                CrossSectionCoverage(
+                    press_id=press_id,
+                    cycle_ts=cycle_ts,
+                    reported_axes=reported_axes,
+                    measured_axes=measured_axes,
+                    missing_reported_axes=missing_reported,
+                    missing_measured_axes=missing_measured,
+                    reported_count=len(reported_axes),
+                    measured_count=len(measured_axes),
+                    complete=len(reported_axes) == len(ANVIL_AXES),
+                )
+            )
+
+        distinct_reported = tuple(a for a in ANVIL_AXES if a in reported_global)
+        distinct_measured = tuple(a for a in ANVIL_AXES if a in measured_global)
+        blocking: list[str] = []
+        if len(distinct_reported) < min_distinct_axes:
+            missing_global = tuple(a for a in ANVIL_AXES if a not in reported_global)
+            blocking.append(
+                f"missing_anvil_axes(observed={len(distinct_reported)}/{len(ANVIL_AXES)},"
+                f"missing={','.join(missing_global) if missing_global else 'none'})"
+            )
+        if min_axes_per_cross_section > 0:
+            deficient = [
+                section for section in sections
+                if section.measured_count < min_axes_per_cross_section
+            ]
+            if deficient:
+                blocking.append(
+                    "insufficient_cross_section_axes("
+                    f"{len(deficient)}/{len(sections)} sections below {min_axes_per_cross_section} measured axes)"
+                )
+
+        return AxisCoverageReport(
+            total_readings=len(rows),
+            active_readings=active_readings,
+            blank_readings=blank_readings,
+            distinct_reported_axes=distinct_reported,
+            distinct_measured_axes=distinct_measured,
+            reported_axis_count=len(distinct_reported),
+            measured_axis_count=len(distinct_measured),
+            coverage_ratio=len(distinct_reported) / float(len(ANVIL_AXES)),
+            cross_sections=tuple(sections),
+            cross_section_count=len(sections),
+            complete_cross_section_count=sum(1 for s in sections if s.complete),
+            incomplete_cross_section_count=sum(1 for s in sections if not s.complete),
+            missing_axis_slots=missing_axis_slots,
+            min_distinct_axes=min_distinct_axes,
+            min_axes_per_cross_section=min_axes_per_cross_section,
+            sufficient_for_calibration=not blocking,
+            blocking_reasons=tuple(blocking),
+        )
